@@ -233,7 +233,16 @@ class GuideDelivery:
             )
             db.commit()
 
-    def prepare(self, account, surface, request_id, for_date, recommendation_ref=None):
+    def prepare(
+        self,
+        account,
+        surface,
+        request_id,
+        for_date,
+        recommendation_ref=None,
+        *,
+        presence_session_id=None,
+    ):
         self.sources.check_account(account)
         if (
             not isinstance(request_id, str)
@@ -243,7 +252,15 @@ class GuideDelivery:
             raise ValueError("invalid request_id")
         if not isinstance(surface, str) or not surface.strip() or len(surface) > 64:
             raise ValueError("invalid surface")
-        params = json.dumps([for_date, recommendation_ref])
+        parameters = [for_date, recommendation_ref]
+        if presence_session_id is not None:
+            if (
+                not isinstance(presence_session_id, str)
+                or not 1 <= len(presence_session_id.strip()) <= 128
+            ):
+                raise ValueError("invalid presence session")
+            parameters.append(presence_session_id)
+        params = json.dumps(parameters)
         if for_date in self.sources.paused_days:
             raise GuideUnavailable("guide_paused")
         key = (account, surface, request_id)
@@ -273,7 +290,14 @@ class GuideDelivery:
             return {"status": "ready", "receipt_id": row[1], **json.loads(row[2])}
 
     def confirm(
-        self, account, surface, receipt_id, presence_session_id, surface_version
+        self,
+        account,
+        surface,
+        receipt_id,
+        presence_session_id,
+        surface_version,
+        *,
+        expected_date=None,
     ):
         self.sources.check_account(account)
         if surface not in {"browser", "cabinet", "bot"}:
@@ -284,12 +308,19 @@ class GuideDelivery:
         with closing(sqlite3.connect(self.path, timeout=3)) as db, db:
             key = (account, surface, receipt_id)
             row = db.execute(
-                "SELECT response FROM guide_delivery WHERE account=? AND surface=? AND receipt_id=?",
+                "SELECT response, parameters FROM guide_delivery WHERE account=? AND surface=? AND receipt_id=?",
                 key,
             ).fetchone()
             if row is None:
                 raise GuideUnavailable("unknown_receipt")
+            parameters = json.loads(row[1])
+            if (expected_date is not None or len(parameters) > 2) and parameters[
+                2:
+            ] != [presence_session_id]:
+                raise GuideUnavailable("unknown_receipt")
             guide = json.loads(row[0])
+            if expected_date is not None and guide["date"] != expected_date:
+                raise GuideUnavailable("current_day_only")
             if guide["date"] in self.sources.paused_days:
                 raise GuideUnavailable("guide_paused")
             event_key = (

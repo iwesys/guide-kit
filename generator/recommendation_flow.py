@@ -97,6 +97,7 @@ class Method:
     next_action: Optional[str]
     criterion: Optional[str]
     short_action: Optional[str] = None
+    material_source: Optional[dict] = None
 
     @property
     def has_material(self) -> bool:
@@ -153,6 +154,7 @@ def load_catalog_snapshot(path: str) -> CatalogSnapshot:
             next_action=material.get("next_action"),
             criterion=material.get("criterion"),
             short_action=_short_action(material, entry["code"]),
+            material_source=entry.get("material_source"),
         )
     return CatalogSnapshot(source_revision=raw["source_revision"], methods=methods)
 

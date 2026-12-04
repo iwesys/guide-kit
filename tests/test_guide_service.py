@@ -1,8 +1,11 @@
 import hashlib
+import json
 import sqlite3
 import sys
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 
 import jwt
@@ -11,9 +14,32 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "generator"))
 from guide_on_request import GuideDelivery, GuideSources, GuideUnavailable
-from guide_service import PAGE_SIZE, respond, verified_account
+from guide_service import PAGE_SIZE, gateway_key_client, respond, verified_account
 
 DAY = "2026-12-04"
+
+
+def test_public_key_request_identifies_the_guide_service():
+    public_key = rsa.generate_private_key(
+        public_exponent=65537, key_size=2048
+    ).public_key()
+    jwks = {"keys": [json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public_key))]}
+
+    class Discovery(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.headers.get("User-Agent") != "IWE-Personal-Guide/1.0":
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(jwks).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Discovery) as server:
+        worker = Thread(target=server.handle_request, daemon=True)
+        worker.start()
+        keys = gateway_key_client(f"http://127.0.0.1:{server.server_port}/jwks")
+        assert keys.fetch_data() == jwks
+        worker.join(timeout=5)
 
 
 def test_real_signature_binds_subject_operation_body_and_lifetime():

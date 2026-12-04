@@ -19,6 +19,14 @@ PAGE_SIZE = 3200
 MAX_BODY = 2048
 
 
+def gateway_key_client(url):
+    return jwt.PyJWKClient(
+        url,
+        timeout=4,
+        headers={"User-Agent": "IWE-Personal-Guide/1.0", "Accept": "application/json"},
+    )
+
+
 def verified_account(token, operation, body, keys):
     key = keys.get_signing_key_from_jwt(token).key
     claims = jwt.decode(
@@ -196,7 +204,7 @@ def main():
         registry=Path(config["registry"]),
     )
     delivery = GuideDelivery(config["delivery_db"], sources)
-    keys = jwt.PyJWKClient(config["jwks_url"], timeout=4)
+    keys = gateway_key_client(config["jwks_url"])
     server = ThreadingHTTPServer(
         ("127.0.0.1", config["port"]),
         handler_for(delivery, keys, ZoneInfo(config["timezone"])),

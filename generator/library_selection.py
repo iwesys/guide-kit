@@ -100,6 +100,8 @@ class Verdict:
     card_field: Optional[str] = None
     quote: Optional[str] = None
     note: str = ""
+    # (condition, case fragment) pairs the judge gave for "applies"; empty for judges that give none.
+    evidence: tuple = ()
 
 
 Judge = Callable[[Card, Any], Verdict]

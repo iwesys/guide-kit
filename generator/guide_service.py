@@ -145,7 +145,9 @@ def respond(delivery, account, operation, args, today):
 def read_context(sources, account, args, now):
     """The read-only recommendation context of the pilot (gateway tool recommendation_context).
 
-    The zone comes from the gateway (the person's profile) or is null; null yields timezone_unknown.
+    The zone comes from the gateway (the person's profile) or is null. A zone this host cannot load
+    (the gateway checks names with Intl, which ignores case and may carry other tzdata) counts as
+    unknown, like an unset one: both yield the timezone_unknown flag instead of no context at all.
     """
     sources.check_account(account)
     if not isinstance(args, dict) or set(args) != {"timezone"}:
@@ -154,11 +156,25 @@ def read_context(sources, account, args, now):
     if zone_name is not None and not isinstance(zone_name, str):
         raise ValueError("invalid timezone")
     # Imported per request: a broken reader must fail this route only, not the guide routes.
-    from recommendation_context import StoredDataError, open_read_only, recommendation_context
+    try:
+        from person_week import zone
+        from recommendation_context import (
+            StoredDataError,
+            open_read_only,
+            recommendation_context,
+        )
+    except Exception as exc:
+        raise OSError("recommendation context reader unavailable") from exc
+    try:
+        zone(zone_name)
+    except ValueError:
+        zone_name = None
 
     try:
         with closing(open_read_only(str(sources.registry))) as connection:
-            return recommendation_context(connection, sources.registry_person, now, zone_name)
+            return recommendation_context(
+                connection, sources.registry_person, now, zone_name
+            )
     except StoredDataError as exc:
         raise OSError("registry unreadable") from exc
 
@@ -197,7 +213,9 @@ def handler_for(delivery, keys, timezone):
                 account = verified_account(token, purpose, raw, keys)
                 if op == "context":
                     now = datetime.now(utc_zone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    result = read_context(delivery.sources, account, json.loads(raw), now)
+                    result = read_context(
+                        delivery.sources, account, json.loads(raw), now
+                    )
                 else:
                     result = respond(
                         delivery,
@@ -216,7 +234,7 @@ def handler_for(delivery, keys, timezone):
                 return self.reply(409, {"error": str(exc)})
             except (ValueError, TypeError, UnicodeError):
                 return self.reply(400, {"error": "invalid_request"})
-            except (OSError, ImportError, KeyError, sqlite3.Error, yaml.YAMLError):
+            except (OSError, KeyError, sqlite3.Error, yaml.YAMLError):
                 return self.reply(503, {"error": "source_unavailable"})
             self.reply(200, result)
 

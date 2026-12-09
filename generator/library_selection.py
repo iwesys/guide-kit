@@ -25,6 +25,16 @@ Rules agreed in peer session 2026-12-05-12-wp521-library-selection-run:
   card or asks a question must quote one item of that card verbatim, so a judge cannot invent
   a condition the card does not state.
 - Library order is kept as returned; ties are the server's business, not re-sorted here.
+
+Week, selection reason and outcomes (pilot decisions 2026-12-09, peer session 2026-12-09-26; the same
+rules as the catalog path, selection_rules.py):
+- `outcomes` {method_id: "mastered" | "not_mastered"}: a mastered card is passed over without a
+  judge call; a card not mastered is judged even inside the window, at most REPEAT_LIMIT repeats
+  (`repeats_used`, counted by the caller from its history), then it is passed over as
+  `repeat_limit_reached` and, when nothing else is selected, the miss reason is `handoff_to_mentor`.
+- Every outcome carries `selection_path` "library", the person's `week` at `now` in `timezone_name`
+  (None without a zone, with the flag `timezone_unknown`) and `flags`; Selected also carries
+  `selection_reason`: first_eligible | skipped_recent_issuance | repeat_not_mastered.
 """
 
 from __future__ import annotations
@@ -32,6 +42,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+from person_week import FLAG_TIMEZONE_UNKNOWN, person_week
+from selection_rules import (
+    FLAG_MASTERY_UNKNOWN,
+    OUTCOME_MASTERED,
+    OUTCOME_NOT_MASTERED,
+    REASON_HANDOFF,
+    REPEAT_LIMIT,
+    SELECTION_FIRST_ELIGIBLE,
+    SELECTION_REPEAT_NOT_MASTERED,
+    SELECTION_SKIPPED_RECENT,
+    check_outcomes,
+    codes_with,
+)
 
 APPLIES = "applies"
 NOT_APPLIES = "not_applies"
@@ -46,9 +70,13 @@ CARD_FIELDS = (FIELD_USE_WHEN, FIELD_DO_NOT_USE_WHEN, FIELD_INPUTS)
 SKIP_SHOWN_RECENTLY = "shown_recently"
 SKIP_REFUSED_IN_SESSION = "refused_in_session"
 SKIP_NOT_APPLICABLE = "not_applicable"
+SKIP_MASTERED = "mastered"
+SKIP_REPEAT_LIMIT = "repeat_limit_reached"
+SELECTION_PATH_LIBRARY = "library"
 
 MISS_LIBRARY_EMPTY = "library_returned_no_candidates"
 MISS_NONE_APPLICABLE = "no_applicable_candidate"
+MISS_HANDOFF = REASON_HANDOFF
 
 DEFAULT_HISTORY_WINDOW_DAYS = 7
 
@@ -131,12 +159,24 @@ class Source:
 
 
 @dataclass(frozen=True)
+class SelectionContext:
+    """What the code computed for the call, the same for every kind of outcome."""
+
+    week: Optional[dict] = None
+    flags: tuple = ()
+    selection_path: str = SELECTION_PATH_LIBRARY
+    mentor_handoff: tuple = ()  # every candidate not mastered past the repeat limit, in library order
+
+
+@dataclass(frozen=True)
 class Selected:
     card: Card
     source: Source
     verdict: Verdict
     skipped: tuple = field(default_factory=tuple)
     card_changed_since_shown: Optional[CardChange] = None
+    selection_reason: str = SELECTION_FIRST_ELIGIBLE
+    context: SelectionContext = field(default_factory=SelectionContext)
 
 
 @dataclass(frozen=True)
@@ -144,6 +184,7 @@ class Miss:
     release_id: Optional[str]
     reason: str
     skipped: tuple = field(default_factory=tuple)
+    context: SelectionContext = field(default_factory=SelectionContext)
 
 
 @dataclass(frozen=True)
@@ -153,6 +194,7 @@ class Question:
     card_field: str
     condition: str
     skipped: tuple = field(default_factory=tuple)
+    context: SelectionContext = field(default_factory=SelectionContext)
 
 
 def _check_candidates(candidates: Sequence[Card]) -> Optional[str]:
@@ -203,23 +245,48 @@ def select(
     now: datetime,
     history_window_days: int = DEFAULT_HISTORY_WINDOW_DAYS,
     session_refused_ids: frozenset = frozenset(),
+    outcomes: Optional[Mapping[str, str]] = None,
+    repeats_used: Optional[Mapping[str, int]] = None,
+    timezone_name: Optional[str] = None,
 ):
     """Return Selected, Miss or Question for candidates in library order. See the module docstring."""
     if isinstance(session_refused_ids, str):
         raise ValueError("session_refused_ids must be a collection of method ids, not one string")
     session_refused_ids = frozenset(session_refused_ids)
     _require_aware(now, "now")
+    check_outcomes(outcomes)
+    repeats_used = repeats_used or {}
+    week = person_week(now, timezone_name)
+    flags = tuple(
+        flag
+        for flag, applies in ((FLAG_TIMEZONE_UNKNOWN, week is None), (FLAG_MASTERY_UNKNOWN, not outcomes))
+        if applies
+    )
     release_id = _check_candidates(candidates)
+    mastered = codes_with(outcomes, OUTCOME_MASTERED)
+    not_mastered = codes_with(outcomes, OUTCOME_NOT_MASTERED)
+    handoff = tuple(
+        c.method_id for c in candidates
+        if c.method_id in not_mastered and repeats_used.get(c.method_id, 0) >= REPEAT_LIMIT
+    )
+    context = SelectionContext(week=week, flags=flags, mentor_handoff=handoff)
     if not candidates:
-        return Miss(release_id=None, reason=MISS_LIBRARY_EMPTY)
+        return Miss(release_id=None, reason=MISS_LIBRARY_EMPTY, context=context)
     recent = _issues_in_window(history, now - timedelta(days=history_window_days))
     skipped = []
     for position, card in enumerate(candidates, start=1):
         if card.method_id in session_refused_ids:
             skipped.append(Skipped(card.method_id, position, SKIP_REFUSED_IN_SESSION))
             continue
+        if card.method_id in mastered:
+            skipped.append(Skipped(card.method_id, position, SKIP_MASTERED))
+            continue
+        is_repeat = card.method_id in not_mastered
+        if card.method_id in handoff:
+            skipped.append(Skipped(card.method_id, position, SKIP_REPEAT_LIMIT))
+            continue
         issues = recent.get(card.method_id, [])
-        if any(issue.sha256 == card.sha256 for issue in issues):
+        if not is_repeat and any(issue.sha256 == card.sha256 for issue in issues):
             skipped.append(Skipped(card.method_id, position, SKIP_SHOWN_RECENTLY))
             continue
         verdict = judge(card, case)
@@ -229,9 +296,19 @@ def select(
             skipped.append(Skipped(card.method_id, position, SKIP_NOT_APPLICABLE, verdict))
             continue
         if verdict.status == UNDETERMINED:
-            return Question(card, source, verdict.card_field, verdict.quote, tuple(skipped))
+            return Question(card, source, verdict.card_field, verdict.quote, tuple(skipped), context)
         change = None
-        if issues:
+        if issues and issues[0].sha256 != card.sha256:
             change = CardChange(issues[0].sha256, card.sha256, issues[0].issued_at)
-        return Selected(card, source, verdict, tuple(skipped), change)
-    return Miss(release_id=release_id, reason=MISS_NONE_APPLICABLE, skipped=tuple(skipped))
+        return Selected(card, source, verdict, tuple(skipped), change, _reason(is_repeat, skipped), context)
+    held_back = any(s.reason == SKIP_SHOWN_RECENTLY for s in skipped)
+    reason = MISS_HANDOFF if handoff and not held_back else MISS_NONE_APPLICABLE
+    return Miss(release_id=release_id, reason=reason, skipped=tuple(skipped), context=context)
+
+
+def _reason(is_repeat: bool, skipped: list) -> str:
+    if is_repeat:
+        return SELECTION_REPEAT_NOT_MASTERED
+    if any(s.reason == SKIP_SHOWN_RECENTLY for s in skipped):
+        return SELECTION_SKIPPED_RECENT
+    return SELECTION_FIRST_ELIGIBLE

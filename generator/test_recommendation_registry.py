@@ -23,6 +23,7 @@ from recommendation_registry import (
     RecommendationFailed,
     RecommendationIssued,
     RecommendationRegistry,
+    RepeatLimitReached,
     RequestConflict,
     TransitionRejected,
     compute_content_hash,
@@ -597,3 +598,53 @@ class TestReplayRequest:
         registry.refuse_request("p-1", "req-1", PARAMS, "no_verifiable_method")
         with pytest.raises(RequestConflict):
             registry.replay_request("p-1", "req-1", {**PARAMS, "probe": "edited"})
+
+
+class TestSelectionRecord:
+    """WP-521 peer session 2026-12-09-26: computed values live outside the replay comparison."""
+
+    def test_old_database_gets_the_new_columns_and_old_requests_replay_unchanged(self, tmp_path):
+        import sqlite3
+
+        db = str(tmp_path / "old.db")
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE request (
+                person_id TEXT NOT NULL, request_id TEXT NOT NULL, request_json TEXT NOT NULL,
+                outcome TEXT NOT NULL, recommendation_ref TEXT UNIQUE, method_code TEXT,
+                reason_code TEXT, created_at TEXT NOT NULL, PRIMARY KEY (person_id, request_id)
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO request VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("p-1", "req-old", '{"method_code":null,"outcome":"refused","params":{"a":1},"raw_ref":null,'
+             '"reason_code":"no_verifiable_method"}', "refused", None, None, "no_verifiable_method",
+             "2026-11-25T08:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+        registry = RecommendationRegistry(db, clock=FakeClock())
+        replay = registry.replay_request("p-1", "req-old", {"a": 1})
+        assert replay.reason_code == "no_verifiable_method" and replay.selection is None
+        fresh = registry.refuse_request("p-1", "req-new", {"a": 1}, "no_verifiable_method", selection={"week": None})
+        assert fresh.selection == {"week": None}
+        assert registry.replay_request("p-1", "req-new", {"a": 1}).selection == {"week": None}
+
+    def test_the_request_moment_is_stored_instead_of_the_clock(self):
+        registry = RecommendationRegistry(":memory:", clock=FakeClock())
+        registry.refuse_request("p-1", "req-1", PARAMS, "no_verifiable_method", at="2026-12-09T12:00:00Z")
+        (created_at,) = registry._conn.execute("SELECT created_at FROM request").fetchone()
+        assert created_at == "2026-12-09T12:00:00Z"
+
+    def test_the_repeat_limit_is_enforced_when_the_request_is_stored(self):
+        registry = RecommendationRegistry(":memory:", clock=FakeClock())
+        repeat = {"selection_reason": "repeat_not_mastered"}
+        for index in range(2):
+            registry.request_recommendation("p-1", f"req-{index}", PARAMS, "sha256:x", "M.1", selection=repeat, repeat_limit=2)
+        with pytest.raises(RepeatLimitReached) as caught:
+            registry.request_recommendation("p-1", "req-9", PARAMS, "sha256:x", "M.1", selection=repeat, repeat_limit=2)
+        assert caught.value.used == 2
+        assert registry.repeats_used("p-1") == {"M.1": 2}
+        assert registry.replay_request("p-1", "req-9", PARAMS) is None  # nothing was stored

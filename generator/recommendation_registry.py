@@ -43,6 +43,18 @@ Confirmation (caller: whoever observed the delivery to the person):
 
 Seven-day window: methods_issued_since(person_id, days=7) lists the method codes
 CONFIRMED as issued to that person; created or shown-only recommendations do not count.
+
+Selection record (WP-521, peer session 2026-12-09-26): a request may carry the values the flow
+computed for it (week, selection reason and path, flags) in `selection`. They are stored in their
+own columns, outside `request_json`, so they never take part in the replay comparison and records
+written before this field existed replay unchanged. A replay returns them as stored, with the
+moment they were computed, so a retry across a week boundary keeps the original week.
+
+Repeat limit: a request whose selection reason is `repeat_not_mastered` may pass `repeat_limit`;
+counting earlier repeats of that method for that person and storing the new request happen in one
+`BEGIN IMMEDIATE` transaction, so two racing requests cannot both take the last repeat. SQLite
+locks the whole database for that transaction; a move to another database should lock the rows of
+(person_id, method_code) instead.
 """
 
 import hashlib
@@ -55,6 +67,8 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
+
+from selection_rules import SELECTION_REPEAT_NOT_MASTERED
 
 RAW_V0_VERSION = "raw-v0"
 
@@ -158,6 +172,17 @@ class RequestResult:
     reason_code: Optional[str]
     replayed: bool
     raw_ref: Optional[str] = None  # the raw_ref stored with the recommendation; None for a refusal
+    selection: Optional[dict] = None  # values the flow computed for the request; None for older records
+
+
+class RepeatLimitReached(Exception):
+    """The method was already repeated as not mastered as many times as the limit allows."""
+
+    def __init__(self, method_code: str, used: int):
+        super().__init__(f"{method_code}: repeat limit reached ({used} repeats used)")
+        self.method_code = method_code
+        self.used = used
+
 
 
 def _utc_now_iso() -> str:
@@ -220,6 +245,8 @@ class RecommendationRegistry:
                 method_code TEXT,
                 reason_code TEXT,
                 created_at TEXT NOT NULL,
+                selection_reason TEXT,
+                selection_json TEXT,
                 PRIMARY KEY (person_id, request_id)
             );
             CREATE TABLE IF NOT EXISTS issue_history (
@@ -241,16 +268,37 @@ class RecommendationRegistry:
             """
         )
         self._conn.commit()
+        self._add_missing_columns("request", {"selection_reason": "TEXT", "selection_json": "TEXT"})
+
+    def _add_missing_columns(self, table: str, columns: dict) -> None:
+        """
+        Bring a database created before these columns existed up to date; existing rows get NULL.
+        The check and the change share one write transaction, so instances opening the same old file
+        at once add each column exactly once.
+        """
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            present = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in present:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
-    def _now(self) -> str:
-        """The injected clock's time; any shape other than YYYY-MM-DDTHH:MM:SSZ is rejected, not stored."""
-        stamp = self._clock()
+    def _now(self, at: Optional[str] = None) -> str:
+        """
+        `at` when the caller fixed the request's moment, else the injected clock's time; any shape
+        other than YYYY-MM-DDTHH:MM:SSZ is rejected, not stored.
+        """
+        stamp = self._clock() if at is None else at
         datetime.strptime(stamp, _ISO_FORMAT)  # raises ValueError for "+00:00", fractions, spaces
         return stamp
+
+    def now(self) -> str:
+        """The registry clock's current time, for a caller that fixes one moment per request."""
+        return self._now()
 
     def create(self, raw_ref: str) -> str:
         """Start a new recommendation attempt in state `created`. Returns its recommendation_ref."""
@@ -286,7 +334,8 @@ class RecommendationRegistry:
 
     def _request_row(self, person_id: str, request_id: str) -> Optional[tuple]:
         return self._conn.execute(
-            "SELECT r.request_json, r.outcome, r.recommendation_ref, r.method_code, r.reason_code, rec.raw_ref "
+            "SELECT r.request_json, r.outcome, r.recommendation_ref, r.method_code, r.reason_code, rec.raw_ref, "
+            "r.selection_json "
             "FROM request r LEFT JOIN recommendation rec ON rec.recommendation_ref = r.recommendation_ref "
             "WHERE r.person_id = ? AND r.request_id = ?",
             (person_id, request_id),
@@ -294,10 +343,11 @@ class RecommendationRegistry:
 
     @staticmethod
     def _stored_result(person_id: str, request_id: str, row: tuple) -> RequestResult:
-        _request_json, outcome, recommendation_ref, method_code, reason_code, raw_ref = row
+        _request_json, outcome, recommendation_ref, method_code, reason_code, raw_ref, selection_json = row
         return RequestResult(
             person_id, request_id, outcome, recommendation_ref, method_code, reason_code,
             replayed=True, raw_ref=raw_ref,
+            selection=json.loads(selection_json) if selection_json is not None else None,
         )
 
     def _replay(self, person_id: str, request_id: str, request_json: str, row: tuple) -> RequestResult:
@@ -316,8 +366,15 @@ class RecommendationRegistry:
         raw_ref: Optional[str] = None,
         method_code: Optional[str] = None,
         reason_code: Optional[str] = None,
+        at: Optional[str] = None,
+        selection: Optional[dict] = None,
+        repeat_limit: Optional[int] = None,
     ) -> RequestResult:
-        """Store one request (and its recommendation row, if any) atomically; replay if it already exists."""
+        """
+        Store one request (and its recommendation row, if any) atomically; replay if it already exists.
+        `selection` is stored outside `request_json`. With `repeat_limit`, earlier repeats of the method
+        are counted inside the same write transaction and RepeatLimitReached is raised at the limit.
+        """
         request_json = _canonical_json(
             {
                 "params": params,
@@ -332,8 +389,15 @@ class RecommendationRegistry:
             if row is not None:
                 return self._replay(person_id, request_id, request_json, row)
             recommendation_ref = f"rec_{uuid.uuid4()}" if outcome == OUTCOME_RECOMMENDATION else None
+            selection_json = _canonical_json(selection) if selection is not None else None
+            selection_reason = (selection or {}).get("selection_reason")
             try:
                 with self._conn:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                    if repeat_limit is not None:
+                        used = self._repeats_used_uncommitted(person_id, method_code)
+                        if used >= repeat_limit:
+                            raise RepeatLimitReached(method_code, used)
                     if recommendation_ref is not None:
                         self._conn.execute(
                             "INSERT INTO recommendation (recommendation_ref, raw_ref, state) VALUES (?, ?, ?)",
@@ -341,10 +405,10 @@ class RecommendationRegistry:
                         )
                     self._conn.execute(
                         "INSERT INTO request (person_id, request_id, request_json, outcome, "
-                        "recommendation_ref, method_code, reason_code, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        "recommendation_ref, method_code, reason_code, created_at, selection_reason, selection_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (person_id, request_id, request_json, outcome, recommendation_ref,
-                         method_code, reason_code, self._now()),
+                         method_code, reason_code, self._now(at), selection_reason, selection_json),
                     )
             except sqlite3.IntegrityError:
                 # Another instance on the same database won the race for this key.
@@ -354,11 +418,44 @@ class RecommendationRegistry:
                 return self._replay(person_id, request_id, request_json, row)
         return RequestResult(
             person_id, request_id, outcome, recommendation_ref, method_code, reason_code,
-            replayed=False, raw_ref=raw_ref,
+            replayed=False, raw_ref=raw_ref, selection=selection,
         )
 
+    # A repeat counts while it may still reach the person or already did: one that expired or failed
+    # never reached them and does not use up the limit; one still in flight does, so a race cannot
+    # hand out a third repeat.
+    _REPEATS_SQL = (
+        "SELECT r.method_code, COUNT(*) FROM request r "
+        "JOIN recommendation rec ON rec.recommendation_ref = r.recommendation_ref "
+        "WHERE r.person_id = ? AND r.selection_reason = ? AND rec.state NOT IN (?, ?) "
+    )
+
+    def _repeats_used_uncommitted(self, person_id: str, method_code: str) -> int:
+        row = self._conn.execute(
+            self._REPEATS_SQL + "AND r.method_code = ? GROUP BY r.method_code",
+            (person_id, SELECTION_REPEAT_NOT_MASTERED, EXPIRED, FAILED, method_code),
+        ).fetchone()
+        return row[1] if row else 0
+
+    def repeats_used(self, person_id: str) -> dict:
+        """method_code -> repeats as not mastered for this person that did not expire or fail."""
+        with self._lock:
+            rows = self._conn.execute(
+                self._REPEATS_SQL + "GROUP BY r.method_code",
+                (person_id, SELECTION_REPEAT_NOT_MASTERED, EXPIRED, FAILED),
+            ).fetchall()
+        return dict(rows)
+
     def request_recommendation(
-        self, person_id: str, request_id: str, params: dict, raw_ref: str, method_code: str
+        self,
+        person_id: str,
+        request_id: str,
+        params: dict,
+        raw_ref: str,
+        method_code: str,
+        at: Optional[str] = None,
+        selection: Optional[dict] = None,
+        repeat_limit: Optional[int] = None,
     ) -> RequestResult:
         """
         Idempotent by (person_id, request_id). The same key with the same parameters, raw_ref and
@@ -367,16 +464,27 @@ class RecommendationRegistry:
         """
         _require_ascii_code("method_code", method_code)
         return self._open_request(
-            person_id, request_id, params, OUTCOME_RECOMMENDATION, raw_ref=raw_ref, method_code=method_code
+            person_id, request_id, params, OUTCOME_RECOMMENDATION, raw_ref=raw_ref, method_code=method_code,
+            at=at, selection=selection, repeat_limit=repeat_limit,
         )
 
-    def refuse_request(self, person_id: str, request_id: str, params: dict, reason_code: str) -> RequestResult:
+    def refuse_request(
+        self,
+        person_id: str,
+        request_id: str,
+        params: dict,
+        reason_code: str,
+        at: Optional[str] = None,
+        selection: Optional[dict] = None,
+    ) -> RequestResult:
         """
         Store a refusal (no recommendation is created). A retry with the same data replays it; a new
         calculation needs a new request_id. reason_code must be a non-empty ASCII code.
         """
         _require_ascii_code("reason_code", reason_code)
-        return self._open_request(person_id, request_id, params, OUTCOME_REFUSED, reason_code=reason_code)
+        return self._open_request(
+            person_id, request_id, params, OUTCOME_REFUSED, reason_code=reason_code, at=at, selection=selection
+        )
 
     def replay_request(self, person_id: str, request_id: str, params: dict) -> Optional[RequestResult]:
         """
@@ -470,9 +578,9 @@ class RecommendationRegistry:
             ),
         )
 
-    def methods_issued_since(self, person_id: str, days: int = 7) -> set:
-        """Method codes CONFIRMED as issued to this person within the last `days` days."""
-        cutoff = datetime.strptime(self._now(), _ISO_FORMAT) - timedelta(days=days)
+    def methods_issued_since(self, person_id: str, days: int = 7, at: Optional[str] = None) -> set:
+        """Method codes CONFIRMED as issued to this person within `days` days before `at` (default: now)."""
+        cutoff = datetime.strptime(self._now(at), _ISO_FORMAT) - timedelta(days=days)
         with self._lock:
             rows = self._conn.execute(
                 "SELECT DISTINCT method_code FROM issue_history WHERE person_id = ? AND issued_at >= ?",

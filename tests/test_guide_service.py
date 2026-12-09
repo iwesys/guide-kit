@@ -14,7 +14,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "generator"))
 from guide_on_request import GuideDelivery, GuideSources, GuideUnavailable
-from guide_service import PAGE_SIZE, gateway_key_client, respond, verified_account
+from guide_service import PAGE_SIZE, ROUTES, gateway_key_client, read_context, respond, verified_account
+from test_recommendation_context import Registry
 
 DAY = "2026-12-04"
 
@@ -60,18 +61,99 @@ def test_real_signature_binds_subject_operation_body_and_lifetime():
         "request_hash": hashlib.sha256(raw).hexdigest(),
     }
     token = jwt.encode(claims, private, algorithm="RS256")
-    assert verified_account(token, "prepare", raw, keys) == "test-pilot"
-    for operation, body in [("confirm", raw), ("prepare", b"{}")]:
+    assert verified_account(token, "guide_prepare", raw, keys) == "test-pilot"
+    for purpose, body in [
+        ("guide_confirm", raw),
+        ("recommendation_context_read", raw),
+        ("guide_prepare", b"{}"),
+    ]:
         with pytest.raises(jwt.InvalidTokenError):
-            verified_account(token, operation, body, keys)
+            verified_account(token, purpose, body, keys)
     for override in [{"aud": "other"}, {"exp": now - 1}, {"exp": now + 90}]:
         with pytest.raises(jwt.InvalidTokenError):
             verified_account(
                 jwt.encode({**claims, **override}, private, algorithm="RS256"),
-                "prepare",
+                "guide_prepare",
                 raw,
                 keys,
             )
+
+
+def test_each_route_accepts_only_its_own_purpose():
+    assert ROUTES == {
+        "/v1/prepare": ("prepare", "guide_prepare"),
+        "/v1/confirm": ("confirm", "guide_confirm"),
+        "/v1/context": ("context", "recommendation_context_read"),
+    }
+
+
+def _context_sources(tmp_path, registry):
+    scope = tmp_path / "scope"
+    scope.write_text("render_allowed_account_ids: [owner]")
+    return GuideSources(
+        "owner", "p-1", scope, tmp_path, tmp_path / "trials", tmp_path / "catalog", registry
+    )
+
+
+def _folder_state(folder):
+    return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+
+def test_context_reads_the_pilot_last_selection_without_touching_the_registry(tmp_path):
+    folder = tmp_path / "registry"
+    folder.mkdir()
+    db = folder / "registry.db"
+    registry = Registry(tmp_path, str(db))
+    issued = registry.issue("req-1")
+    registry.close()
+    sources = _context_sources(tmp_path, db)
+    before = _folder_state(folder)
+
+    result = read_context(sources, "owner", {"timezone": "Europe/Moscow"}, "2026-12-09T12:00:00Z")
+
+    assert result["tool_version"] == 1
+    assert result["history_state"] == "last_issued"
+    assert result["flags"] == []
+    assert result["now"]["week"]["timezone"] == "Europe/Moscow"
+    selection = result["last_selection"]
+    assert selection["outcome"] == "recommendation"
+    assert selection["recommendation_ref"] == issued.result.recommendation_ref
+    # Same bytes, same files: no -wal, -shm or -journal appeared next to the registry.
+    assert _folder_state(folder) == before
+
+
+def test_context_without_a_zone_is_flagged_not_refused(tmp_path):
+    db = tmp_path / "registry.db"
+    Registry(tmp_path, str(db)).close()
+    result = read_context(
+        _context_sources(tmp_path, db), "owner", {"timezone": None}, "2026-12-09T12:00:00Z"
+    )
+    assert result["flags"] == ["timezone_unknown"]
+    assert result["now"]["week"] is None
+    assert result["history_state"] == "none"
+    assert result["last_selection"] is None
+
+
+def test_context_refuses_other_accounts_and_malformed_requests(tmp_path):
+    db = tmp_path / "registry.db"
+    Registry(tmp_path, str(db)).close()
+    sources = _context_sources(tmp_path, db)
+    now = "2026-12-09T12:00:00Z"
+    with pytest.raises(GuideUnavailable, match="outside_pilot_scope"):
+        read_context(sources, "other", {"timezone": None}, now)
+    for args in [{}, {"timezone": None, "person": "p-2"}, {"timezone": 3}, {"timezone": "Not/AZone"}, []]:
+        with pytest.raises(ValueError):
+            read_context(sources, "owner", args, now)
+
+
+def test_context_reports_a_missing_registry_as_unavailable_source(tmp_path):
+    with pytest.raises(OSError):
+        read_context(
+            _context_sources(tmp_path, tmp_path / "absent.db"),
+            "owner",
+            {"timezone": None},
+            "2026-12-09T12:00:00Z",
+        )
 
 
 def test_paginated_guide_scope_retries_and_actual_confirmation(tmp_path):

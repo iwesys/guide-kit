@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timezone as utc_zone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -17,6 +17,12 @@ from guide_on_request import GuideDelivery, GuideSources, GuideUnavailable
 
 PAGE_SIZE = 3200
 MAX_BODY = 2048
+# Route -> (operation, assertion purpose). The gateway signs each request for exactly one purpose.
+ROUTES = {
+    "/v1/prepare": ("prepare", "guide_prepare"),
+    "/v1/confirm": ("confirm", "guide_confirm"),
+    "/v1/context": ("context", "recommendation_context_read"),
+}
 
 
 def gateway_key_client(url):
@@ -27,7 +33,7 @@ def gateway_key_client(url):
     )
 
 
-def verified_account(token, operation, body, keys):
+def verified_account(token, purpose, body, keys):
     key = keys.get_signing_key_from_jwt(token).key
     claims = jwt.decode(
         token,
@@ -39,7 +45,7 @@ def verified_account(token, operation, body, keys):
     )
     expected = hashlib.sha256(body).hexdigest()
     if (
-        claims["purpose"] != f"guide_{operation}"
+        claims["purpose"] != purpose
         or not isinstance(claims["request_hash"], str)
         or not hmac.compare_digest(claims["request_hash"], expected)
         or not 0 < claims["exp"] - claims["iat"] <= 60
@@ -136,6 +142,27 @@ def respond(delivery, account, operation, args, today):
     return result
 
 
+def read_context(sources, account, args, now):
+    """The read-only recommendation context of the pilot (gateway tool recommendation_context).
+
+    The zone comes from the gateway (the person's profile) or is null; null yields timezone_unknown.
+    """
+    sources.check_account(account)
+    if not isinstance(args, dict) or set(args) != {"timezone"}:
+        raise ValueError("invalid request")
+    zone_name = args["timezone"]
+    if zone_name is not None and not isinstance(zone_name, str):
+        raise ValueError("invalid timezone")
+    # Imported per request: a broken reader must fail this route only, not the guide routes.
+    from recommendation_context import StoredDataError, open_read_only, recommendation_context
+
+    try:
+        with closing(open_read_only(str(sources.registry))) as connection:
+            return recommendation_context(connection, sources.registry_person, now, zone_name)
+    except StoredDataError as exc:
+        raise OSError("registry unreadable") from exc
+
+
 def handler_for(delivery, keys, timezone):
     class GuideHandler(BaseHTTPRequestHandler):
         timeout = 10
@@ -153,10 +180,10 @@ def handler_for(delivery, keys, timezone):
             self.wfile.write(raw)
 
         def do_POST(self):
-            routes = {"/v1/prepare": "prepare", "/v1/confirm": "confirm"}
-            op = routes.get(self.path)
-            if op is None:
+            route = ROUTES.get(self.path)
+            if route is None:
                 return self.reply(404, {"error": "unknown_operation"})
+            op, purpose = route
             try:
                 size = int(self.headers.get("Content-Length", 0))
                 if self.headers.get("Transfer-Encoding") or not 0 < size <= MAX_BODY:
@@ -167,14 +194,18 @@ def handler_for(delivery, keys, timezone):
                 token = self.headers.get("X-Gateway-Assertion", "")
                 if not token:
                     return self.reply(403, {"error": "access_denied"})
-                account = verified_account(token, op, raw, keys)
-                result = respond(
-                    delivery,
-                    account,
-                    op,
-                    json.loads(raw),
-                    datetime.now(timezone).date().isoformat(),
-                )
+                account = verified_account(token, purpose, raw, keys)
+                if op == "context":
+                    now = datetime.now(utc_zone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    result = read_context(delivery.sources, account, json.loads(raw), now)
+                else:
+                    result = respond(
+                        delivery,
+                        account,
+                        op,
+                        json.loads(raw),
+                        datetime.now(timezone).date().isoformat(),
+                    )
             except jwt.PyJWKClientConnectionError:
                 return self.reply(503, {"error": "verification_unavailable"})
             except jwt.PyJWTError:
@@ -185,7 +216,7 @@ def handler_for(delivery, keys, timezone):
                 return self.reply(409, {"error": str(exc)})
             except (ValueError, TypeError, UnicodeError):
                 return self.reply(400, {"error": "invalid_request"})
-            except (OSError, KeyError, sqlite3.Error, yaml.YAMLError):
+            except (OSError, ImportError, KeyError, sqlite3.Error, yaml.YAMLError):
                 return self.reply(503, {"error": "source_unavailable"})
             self.reply(200, result)
 

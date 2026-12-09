@@ -15,7 +15,17 @@ from pathlib import Path
 
 import pytest
 
+from person_week import FLAG_TIMEZONE_UNKNOWN
+from selection_rules import (
+    FLAG_MASTERY_UNKNOWN,
+    SELECTION_FIRST_ELIGIBLE,
+    SELECTION_REPEAT_NOT_MASTERED,
+    SELECTION_SKIPPED_RECENT,
+)
 from library_selection import (
+    MISS_HANDOFF,
+    SKIP_MASTERED,
+    SKIP_REPEAT_LIMIT,
     APPLIES,
     FIELD_DO_NOT_USE_WHEN,
     FIELD_INPUTS,
@@ -358,3 +368,57 @@ def test_malformed_read_answer_is_rejected(changes, message):
 def test_well_formed_read_answer_builds_the_card():
     card = Card.from_read(_read_record())
     assert card == Card(A, "fc08ad33", CARDS[A].sha256, CARDS[A].use_when, CARDS[A].do_not_use_when, CARDS[A].inputs)
+
+
+# --- week, selection reason and outcomes (pilot decisions 2026-12-09, peer session 2026-12-09-26) ---
+
+
+def test_first_card_is_chosen_as_first_eligible_with_the_week_in_the_persons_zone():
+    outcome, _ = run((A, B), [], {A: YES}, timezone_name="Europe/Moscow")
+    assert isinstance(outcome, Selected)
+    assert outcome.selection_reason == SELECTION_FIRST_ELIGIBLE
+    assert outcome.context.selection_path == "library"
+    assert (outcome.context.week["iso_year"], outcome.context.week["iso_week"]) == (2026, 49)
+    assert outcome.context.flags == (FLAG_MASTERY_UNKNOWN,)
+
+
+def test_a_card_after_a_recently_shown_one_names_that_reason_and_no_zone_is_flagged():
+    outcome, _ = run((A, B), [shown(A)], {B: YES})
+    assert (outcome.card.method_id, outcome.selection_reason) == (B, SELECTION_SKIPPED_RECENT)
+    assert outcome.context.week is None
+    assert FLAG_TIMEZONE_UNKNOWN in outcome.context.flags
+
+
+def test_a_card_not_mastered_is_judged_again_inside_the_window():
+    outcome, calls = run((A, B), [shown(A)], {A: YES}, outcomes={A: "not_mastered"})
+    assert (outcome.card.method_id, outcome.selection_reason) == (A, SELECTION_REPEAT_NOT_MASTERED)
+    assert outcome.card_changed_since_shown is None
+    assert calls == [A]
+    assert FLAG_MASTERY_UNKNOWN not in outcome.context.flags
+
+
+def test_a_card_past_the_repeat_limit_is_passed_over_and_alone_it_is_a_handoff():
+    outcome, calls = run((A,), [shown(A)], {}, outcomes={A: "not_mastered"}, repeats_used={A: 2})
+    assert isinstance(outcome, Miss)
+    assert outcome.reason == MISS_HANDOFF == "handoff_to_mentor"
+    assert skipped_view(outcome) == [(A, SKIP_REPEAT_LIMIT)]
+    assert calls == []
+
+
+def test_a_mastered_card_is_passed_over_without_a_judge_call():
+    outcome, calls = run((A, B), [], {B: YES}, outcomes={A: "mastered"})
+    assert outcome.card.method_id == B
+    assert skipped_view(outcome) == [(A, SKIP_MASTERED)]
+    assert calls == [B]
+
+
+def test_malformed_outcomes_are_rejected():
+    with pytest.raises(ValueError):
+        run((A,), [], {A: YES}, outcomes={A: "half"})
+
+
+def test_every_card_past_the_repeat_limit_is_listed_for_the_mentor_even_after_a_pick():
+    outcome, calls = run((A, B), [], {A: YES}, outcomes={B: "not_mastered"}, repeats_used={B: 2})
+    assert outcome.card.method_id == A
+    assert outcome.context.mentor_handoff == (B,)
+    assert calls == [A]

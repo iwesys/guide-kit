@@ -20,6 +20,8 @@ from recommendation_flow import (
     CatalogSnapshot,
     Method,
     RecommendationFlow,
+    _outcome_json,
+    choose_method,
     _raw_ref,
     eligible_methods,
     load_catalog_snapshot,
@@ -37,6 +39,14 @@ from recommendation_registry import (
     SHOWN,
     TransitionRejected,
     compute_content_hash,
+)
+from person_week import FLAG_TIMEZONE_UNKNOWN
+from selection_rules import (
+    FLAG_MASTERY_UNKNOWN,
+    REASON_HANDOFF,
+    SELECTION_FIRST_ELIGIBLE,
+    SELECTION_REPEAT_NOT_MASTERED,
+    SELECTION_SKIPPED_RECENT,
 )
 from test_recommendation_registry import FakeClock
 
@@ -108,7 +118,7 @@ class TestRequest:
         assert outcome.result.method_code == "M.052"
         assert outcome.method.next_action == MATERIAL["next_action"]
         assert (outcome.slot, outcome.slot_cut_date) == ("slot-a", "2026-11-20")
-        assert outcome.flags == (FLAG_SELECTION_PROVISIONAL,)
+        assert outcome.flags == (FLAG_SELECTION_PROVISIONAL, FLAG_TIMEZONE_UNKNOWN, FLAG_MASTERY_UNKNOWN)
 
     def test_missing_slot_is_reported_and_does_not_filter(self, snapshot):
         flow, _ = _flow(snapshot)
@@ -453,7 +463,7 @@ class TestCommandLine:
         assert issued["next_action"] == MATERIAL["next_action"]
         assert issued["criterion"] == MATERIAL["criterion"]
         assert (issued["slot"], issued["slot_cut_date"]) == ("slot-a", "2026-11-20")
-        assert issued["flags"] == ["selection_provisional"]
+        assert issued["flags"] == ["selection_provisional", "timezone_unknown", "mastery_unknown"]
 
         replay = self._request(capsys, db, snapshot_file, "req-1", "--slot", "slot-a", "--slot-cut-date", "2026-11-20")
         assert replay["replayed"] is True and replay["recommendation_ref"] == ref
@@ -604,3 +614,208 @@ class TestShortAction:
         capsys.readouterr()
         second = request("req-2")
         assert second["method_code"] == "M.026" and second["short_action"] is None
+
+
+MOSCOW = "Europe/Moscow"
+SUNDAY_LAST_SECOND = "2026-12-13T20:59:59Z"  # 23:59:59 in Moscow, week 50
+MONDAY_FIRST_SECOND = "2026-12-13T21:00:00Z"  # 00:00:00 in Moscow, week 51
+
+
+def _issue(flow, request_id, now=None, outcomes=None):
+    outcome = flow.request("p-1", request_id, PARAMS, now=now, outcomes=outcomes)
+    flow.confirm_delivery(outcome.result.recommendation_ref, surface="morning-message")
+    return outcome
+
+
+class TestWeekAndReason:
+    """Pilot decision 2026-12-09: the week and the selection reason are computed here, not by a model."""
+
+    def test_the_week_follows_the_persons_zone_across_the_boundary(self, snapshot):
+        flow, _ = _flow(snapshot)
+        sunday = flow.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND)
+        monday = flow.request("p-1", "req-2", PARAMS, timezone_name=MOSCOW, now=MONDAY_FIRST_SECOND)
+        assert (sunday.selection["week"]["iso_week"], monday.selection["week"]["iso_week"]) == (50, 51)
+        assert FLAG_TIMEZONE_UNKNOWN not in sunday.flags
+
+    def test_without_a_zone_there_is_no_week_and_a_flag(self, snapshot):
+        flow, _ = _flow(snapshot)
+        outcome = flow.request("p-1", "req-1", PARAMS, now=SUNDAY_LAST_SECOND)
+        assert outcome.selection["week"] is None
+        assert FLAG_TIMEZONE_UNKNOWN in outcome.flags
+
+    def test_identical_time_twice_gives_the_same_branch(self, snapshot):
+        first, _ = _flow(snapshot)
+        second, _ = _flow(snapshot)
+        a = first.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND)
+        b = second.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND)
+        assert (a.result.method_code, a.selection) == (b.result.method_code, b.selection)
+
+    def test_the_seven_day_window_ends_at_one_second_by_the_request_moment(self, snapshot):
+        # The window counts from the confirmed delivery, recorded by the registry clock.
+        flow, _ = _flow(snapshot, FakeClock("2026-12-01T10:00:00Z"))
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")  # M.052 delivered at 10:00:00
+        inside = flow.request("p-1", "req-2", PARAMS, now="2026-12-08T09:59:59Z")
+        after = flow.request("p-1", "req-3", PARAMS, now="2026-12-08T10:00:01Z")
+        assert (inside.result.method_code, inside.selection["selection_reason"]) == ("M.026", SELECTION_SKIPPED_RECENT)
+        assert (after.result.method_code, after.selection["selection_reason"]) == ("M.052", SELECTION_FIRST_ELIGIBLE)
+
+    def test_the_week_alone_does_not_change_the_method_yet(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock("2026-12-12T10:00:00Z"))
+        _issue(flow, "req-1", now="2026-12-12T10:00:00Z")
+        sunday = flow.request("p-1", "req-2", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND)
+        monday = flow.request("p-1", "req-3", PARAMS, timezone_name=MOSCOW, now=MONDAY_FIRST_SECOND)
+        assert sunday.result.method_code == monday.result.method_code == "M.026"
+        assert sunday.selection["selection_reason"] == monday.selection["selection_reason"] == SELECTION_SKIPPED_RECENT
+
+    def test_the_response_carries_version_reason_path_week_and_a_null_basis(self, snapshot):
+        flow, _ = _flow(snapshot)
+        body = _outcome_json(flow.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND))
+        assert body["response_version"] == 2
+        assert (body["selection_reason"], body["selection_path"], body["selection_basis"]) == (
+            SELECTION_FIRST_ELIGIBLE, "catalog", None,
+        )
+        assert body["week"]["iso_week"] == 50 and body["computed_at"] == SUNDAY_LAST_SECOND
+        assert body["mentor_handoff_methods"] == []
+
+    def test_a_replay_after_the_boundary_returns_the_week_it_was_computed_for(self, snapshot):
+        flow, _ = _flow(snapshot)
+        flow.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=SUNDAY_LAST_SECOND)
+        replay = flow.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW, now=MONDAY_FIRST_SECOND)
+        assert replay.result.replayed is True
+        assert replay.selection["week"]["iso_week"] == 50
+        assert replay.selection["computed_at"] == SUNDAY_LAST_SECOND
+
+    def test_another_zone_or_a_zone_added_under_the_same_request_id_is_a_conflict(self, snapshot):
+        flow, _ = _flow(snapshot)
+        flow.request("p-1", "req-1", PARAMS, timezone_name=MOSCOW)
+        with pytest.raises(RequestConflict):
+            flow.request("p-1", "req-1", PARAMS, timezone_name="America/New_York")
+        flow.request("p-1", "req-2", PARAMS)
+        with pytest.raises(RequestConflict):
+            flow.request("p-1", "req-2", PARAMS, timezone_name=MOSCOW)
+
+    def test_an_unknown_zone_or_a_moment_in_another_format_is_invalid_input(self, snapshot):
+        flow, _ = _flow(snapshot)
+        with pytest.raises(ValueError):
+            flow.request("p-1", "req-1", PARAMS, timezone_name="Mars/Base")
+        with pytest.raises(ValueError):
+            flow.request("p-1", "req-2", PARAMS, now="2026-12-09 12:00")
+
+
+DELIVERED = "2026-12-01T10:00:00Z"
+
+
+class TestMasteryOutcomes:
+    """Pilot decision 2026-12-09: a method not mastered may come back, at most twice, then the mentor."""
+
+    # Every delivery below is confirmed at this moment, so all requests fall inside the seven-day window.
+
+    def test_a_method_not_mastered_comes_back_inside_the_window(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")  # M.052
+        without = flow.request("p-1", "req-2", PARAMS, now="2026-12-02T10:00:00Z")
+        repeat = flow.request("p-1", "req-3", PARAMS, now="2026-12-02T10:00:00Z", outcomes={"M.052": "not_mastered"})
+        assert without.result.method_code == "M.026"  # same moment, no outcome: the window holds M.052 back
+        assert (repeat.result.method_code, repeat.selection["selection_reason"]) == ("M.052", SELECTION_REPEAT_NOT_MASTERED)
+        assert FLAG_MASTERY_UNKNOWN in without.flags and FLAG_MASTERY_UNKNOWN not in repeat.flags
+
+    def test_after_two_repeats_the_method_goes_to_the_mentor_and_the_next_one_is_chosen(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        not_mastered = {"M.052": "not_mastered"}
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")
+        _issue(flow, "req-2", now="2026-12-02T10:00:00Z", outcomes=not_mastered)
+        _issue(flow, "req-3", now="2026-12-03T10:00:00Z", outcomes=not_mastered)
+        third = flow.request("p-1", "req-4", PARAMS, now="2026-12-04T10:00:00Z", outcomes=not_mastered)
+        assert third.result.method_code == "M.026"
+        assert third.selection["mentor_handoff_methods"] == ["M.052"]
+
+    def test_when_only_a_method_past_its_limit_is_left_the_refusal_is_a_handoff(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        both = {"M.052": "not_mastered", "M.026": "not_mastered"}
+        for index in range(4):
+            _issue(flow, f"req-{index}", now=f"2026-12-0{index + 1}T10:00:00Z", outcomes=both)
+        refused = flow.request("p-1", "req-9", PARAMS, now="2026-12-06T10:00:00Z", outcomes=both)
+        assert (refused.result.outcome, refused.result.reason_code) == (OUTCOME_REFUSED, REASON_HANDOFF)
+        assert refused.selection["mentor_handoff_methods"] == ["M.052", "M.026"]
+
+    def test_a_mastered_method_does_not_return_and_opens_its_dependants(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        outcome = flow.request("p-1", "req-1", PARAMS, outcomes={"M.052": "mastered", "M.026": "mastered"})
+        assert outcome.result.method_code == "M.030"
+
+    def test_other_outcomes_under_the_same_request_id_are_a_conflict_and_empty_is_not_absent(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        flow.request("p-1", "req-1", PARAMS, outcomes={"M.052": "not_mastered"})
+        with pytest.raises(RequestConflict):
+            flow.request("p-1", "req-1", PARAMS, outcomes={"M.052": "mastered"})
+        flow.request("p-1", "req-2", PARAMS, outcomes={})
+        with pytest.raises(RequestConflict):
+            flow.request("p-1", "req-2", PARAMS)
+
+    @pytest.mark.parametrize("outcomes", [{"M.052": "maybe"}, {"": "mastered"}, ["M.052"]])
+    def test_malformed_outcomes_are_invalid_input(self, snapshot, outcomes):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        with pytest.raises(ValueError):
+            flow.request("p-1", "req-1", PARAMS, outcomes=outcomes)
+
+    def test_a_repeat_lost_to_a_parallel_request_is_replaced_by_another_choice(self, snapshot, monkeypatch):
+        flow, registry = _flow(snapshot, FakeClock(DELIVERED))
+        not_mastered = {"M.052": "not_mastered"}
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")
+        _issue(flow, "req-2", now="2026-12-02T10:00:00Z", outcomes=not_mastered)
+        _issue(flow, "req-3", now="2026-12-03T10:00:00Z", outcomes=not_mastered)
+        monkeypatch.setattr(registry, "repeats_used", lambda person_id: {})  # stale count, as in a race
+        outcome = flow.request("p-1", "req-4", PARAMS, now="2026-12-04T10:00:00Z", outcomes=not_mastered)
+        assert outcome.result.method_code == "M.026"
+        assert outcome.selection["mentor_handoff_methods"] == ["M.052"]
+
+
+class TestCommandLineWeek:
+    def test_zone_moment_and_outcomes_reach_the_response(self, tmp_path, snapshot_file, capsys):
+        db = str(tmp_path / "registry.db")
+        assert main(["--db", db, "init"]) == 0
+        capsys.readouterr()
+        assert main([
+            "--db", db, "request", "--snapshot", snapshot_file, "--person", "p-1", "--request-id", "req-1",
+            "--params-json", json.dumps(PARAMS), "--timezone", MOSCOW, "--now", MONDAY_FIRST_SECOND,
+            "--outcomes-json", json.dumps({"M.052": "mastered"}),
+        ]) == 0
+        body = json.loads(capsys.readouterr().out)
+        assert body["method_code"] == "M.026"
+        assert (body["week"]["iso_year"], body["week"]["iso_week"]) == (2026, 51)
+        assert body["selection_reason"] == SELECTION_FIRST_ELIGIBLE
+        assert "timezone_unknown" not in body["flags"] and "mastery_unknown" not in body["flags"]
+
+
+class TestReviewFixes:
+    """Cold code review of 2026-12-09: completeness of the mentor list, what uses up a repeat, refusal code."""
+
+    def test_a_method_past_its_limit_after_the_chosen_one_is_still_listed_for_the_mentor(self, snapshot):
+        choice = choose_method(
+            eligible_methods(snapshot, frozenset()), recent=set(),
+            not_mastered=frozenset({"M.026"}), repeats_used={"M.026": 2},
+        )
+        assert (choice.method.code, choice.selection_reason) == ("M.052", SELECTION_FIRST_ELIGIBLE)
+        assert choice.mentor_handoff == ("M.026",)
+
+    def test_a_repeat_that_expired_does_not_use_up_the_limit(self, snapshot):
+        flow, registry = _flow(snapshot, FakeClock(DELIVERED))
+        not_mastered = {"M.052": "not_mastered"}
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")
+        _issue(flow, "req-2", now="2026-12-02T10:00:00Z", outcomes=not_mastered)
+        lost = flow.request("p-1", "req-3", PARAMS, now="2026-12-03T10:00:00Z", outcomes=not_mastered)
+        registry.mark_failed(lost.result.recommendation_ref, stage="render")
+        assert registry.repeats_used("p-1") == {"M.052": 1}
+        again = flow.request("p-1", "req-4", PARAMS, now="2026-12-04T10:00:00Z", outcomes=not_mastered)
+        assert (again.result.method_code, again.selection["selection_reason"]) == ("M.052", SELECTION_REPEAT_NOT_MASTERED)
+
+    def test_methods_held_back_by_the_window_keep_the_refusal_all_recently_issued(self, snapshot):
+        flow, _ = _flow(snapshot, FakeClock(DELIVERED))
+        not_mastered = {"M.052": "not_mastered"}
+        _issue(flow, "req-1", now="2026-12-01T10:00:00Z")  # M.052
+        _issue(flow, "req-2", now="2026-12-01T10:00:00Z")  # M.026
+        _issue(flow, "req-3", now="2026-12-02T10:00:00Z", outcomes=not_mastered)
+        _issue(flow, "req-4", now="2026-12-03T10:00:00Z", outcomes=not_mastered)
+        refused = flow.request("p-1", "req-9", PARAMS, now="2026-12-04T10:00:00Z", outcomes=not_mastered)
+        assert (refused.result.outcome, refused.result.reason_code) == (OUTCOME_REFUSED, REASON_ALL_RECENT)
+        assert refused.selection["mentor_handoff_methods"] == ["M.052"]

@@ -34,7 +34,27 @@ it, after collapsing runs of whitespace into one space (the caller's limit is th
 hand); the text itself is returned and hashed as written. It is part of the shown texts, so it is part of the hash; a method without it hashes exactly
 as before the field existed, so earlier requests replay unchanged.
 
-Reason codes of a refusal: `no_verifiable_method`, `all_recently_issued`.
+Week and selection reason (pilot decision 2026-12-09, peer session 2026-12-09-26 with Kimi and Codex,
+cold review by Fable). Both are computed here, never by a model, and returned with the response
+(`response_version` 2):
+- One moment per request (`now`, default the registry clock) drives the seven-day window and the
+  week. The week is the ISO week of the person's local date in their IANA zone (person_week.py); no
+  zone gives `week: null` and the flag `timezone_unknown`. The week does not steer selection yet.
+- `selection_reason` names why this method, from a closed list: `first_eligible` (first eligible in
+  catalog order), `skipped_recent_issuance` (earlier eligible methods were issued within the window),
+  `repeat_not_mastered` (the person tried the method and did not master it). `selection_path` is
+  `catalog`. `selection_basis` (raw-v0: bottleneck|qualification|connected_source) stays null until a
+  method can be mapped to a slot.
+- Three facts, three rules: issued -> not again for seven days; outcome `not_mastered` -> allowed
+  again before the window ends, at most REPEAT_LIMIT repeats, then the method is listed in
+  `mentor_handoff_methods` and, if nothing else is left, the refusal is `handoff_to_mentor`; outcome
+  `mastered` -> counts as done (does not return, opens the methods that depend on it). Outcomes come
+  from the caller (`outcomes`); without them the response carries `mastery_unknown`.
+- Time zone and outcomes are part of the idempotency key (a retry must send the same ones); the
+  computed values are stored outside it and a replay returns them as computed, with `computed_at`.
+
+Reason codes of a refusal: `no_verifiable_method`, `all_recently_issued`, `handoff_to_mentor`; a
+consumer treats an unknown code as a plain refusal.
 Replay: a retry with the same (person_id, request_id) and the same parameters returns the stored
 outcome without selecting again, so it never depends on today's history, and two identical
 requests racing each other both get the one stored outcome. The set of methods the person
@@ -59,6 +79,19 @@ import sys
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
+from person_week import FLAG_TIMEZONE_UNKNOWN, parse_utc, person_week, zone
+from selection_rules import (
+    FLAG_MASTERY_UNKNOWN,
+    OUTCOME_MASTERED,
+    OUTCOME_NOT_MASTERED,
+    REASON_HANDOFF,
+    REPEAT_LIMIT,
+    SELECTION_FIRST_ELIGIBLE,
+    SELECTION_REPEAT_NOT_MASTERED,
+    SELECTION_SKIPPED_RECENT,
+    check_outcomes,
+    codes_with,
+)
 from recommendation_registry import (
     CREATED,
     EXPIRED,
@@ -69,6 +102,7 @@ from recommendation_registry import (
     SHOWN,
     RecommendationIssued,
     RecommendationRegistry,
+    RepeatLimitReached,
     RequestConflict,
     RequestResult,
     TransitionRejected,
@@ -83,9 +117,11 @@ FLAG_SELECTION_PROVISIONAL = "selection_provisional"
 FLAG_MATERIAL_UNAVAILABLE = "material_unavailable"
 FLAG_MATERIAL_CHANGED = "material_changed"
 FLAG_NOT_LIVE = "recommendation_not_live"
+SELECTION_PATH_CATALOG = "catalog"
+RESPONSE_VERSION = 2
 WINDOW_DAYS = 7
 SHORT_ACTION_MAX = 80  # keep in sync with MAX_METHOD_CHARS of the morning message reader (WP-623)
-RESERVED_PARAM_KEYS = ("slot", "slot_cut_date")
+RESERVED_PARAM_KEYS = ("slot", "slot_cut_date", "timezone", "outcomes")
 
 
 @dataclass(frozen=True)
@@ -118,6 +154,47 @@ class FlowOutcome:
     slot_cut_date: Optional[str]
     flags: tuple = field(default_factory=tuple)
     state: Optional[str] = None  # registry state of the recommendation; None for a refusal
+    selection: Optional[dict] = None  # week, reason, path as computed for the request; None for older records
+
+
+@dataclass(frozen=True)
+class Choice:
+    method: Optional[Method]
+    selection_reason: Optional[str]
+    refusal: Optional[str]
+    mentor_handoff: tuple
+
+
+def choose_method(candidates: list, recent: set, not_mastered: frozenset, repeats_used: dict) -> Choice:
+    """
+    The first candidate in catalog order that may be issued now. A method not mastered is allowed
+    inside the window until it was repeated REPEAT_LIMIT times; after that it goes to the mentor.
+    Every such method is listed for the mentor, wherever it stands relative to the chosen one. A
+    refusal is `handoff_to_mentor` only when nothing else is left: methods held back by the window
+    come back on their own, so their refusal stays `all_recently_issued`.
+    """
+    handoff = tuple(
+        m.code for m in candidates if m.code in not_mastered and repeats_used.get(m.code, 0) >= REPEAT_LIMIT
+    )
+    skipped_recent = False
+    for method in candidates:
+        if method.code in handoff:
+            continue
+        if method.code in not_mastered:
+            return Choice(method, SELECTION_REPEAT_NOT_MASTERED, None, handoff)
+        if method.code in recent:
+            skipped_recent = True
+            continue
+        reason = SELECTION_SKIPPED_RECENT if skipped_recent else SELECTION_FIRST_ELIGIBLE
+        return Choice(method, reason, None, handoff)
+    if skipped_recent:
+        refusal = REASON_ALL_RECENT
+    elif handoff:
+        refusal = REASON_HANDOFF
+    else:
+        refusal = REASON_NO_METHOD
+    return Choice(None, None, refusal, handoff)
+
 
 
 @dataclass
@@ -206,19 +283,35 @@ class RecommendationFlow:
         slot: Optional[str] = None,
         slot_cut_date: Optional[str] = None,
         done_codes: frozenset = frozenset(),
+        timezone_name: Optional[str] = None,
+        outcomes: Optional[dict] = None,
+        now: Optional[str] = None,
     ) -> FlowOutcome:
         """
-        Idempotent by (person_id, request_id). The slot and its date are part of the stored
-        parameters: the same key with another slot is a RequestConflict, like any other change.
+        Idempotent by (person_id, request_id). The slot and its date, the time zone and the outcomes
+        are part of the stored parameters: the same key with any of them changed is a
+        RequestConflict. A zone or outcomes not given are left out of the key, so requests stored
+        before they existed replay unchanged. `now` (YYYY-MM-DDTHH:MM:SSZ) fixes the request's moment.
         """
         reserved = [key for key in RESERVED_PARAM_KEYS if key in params]
         if reserved:
-            raise ValueError(f"params must not contain {reserved}: pass the slot as its own argument")
+            raise ValueError(f"params must not contain {reserved}: pass them as their own arguments")
+        zone(timezone_name)
+        check_outcomes(outcomes)
+        # `now` comes from the trusted server route (and tests); it is not bounded by the clock here.
+        moment = now if now is not None else self._registry.now()
+        parse_utc(moment)
         key_params = {**params, "slot": slot, "slot_cut_date": slot_cut_date}
+        if timezone_name is not None:
+            key_params["timezone"] = timezone_name
+        if outcomes is not None:
+            key_params["outcomes"] = outcomes
         stored = self._registry.replay_request(person_id, request_id, key_params)
         if stored is None:
             try:
-                stored = self._issue_new(person_id, request_id, key_params, done_codes)
+                stored = self._issue_new(
+                    person_id, request_id, key_params, done_codes, moment, timezone_name, outcomes
+                )
             except RequestConflict:
                 # An identical request raced this one and stored a different pick. The stored
                 # outcome wins when the parameters match; replay_request raises if they do not.
@@ -242,17 +335,50 @@ class RecommendationFlow:
             pass  # an identical request marked it first; the state read below is the truth
         return replace(outcome, state=self._registry.state_of(ref))
 
-    def _issue_new(self, person_id: str, request_id: str, key_params: dict, done_codes: frozenset) -> RequestResult:
-        candidates = eligible_methods(self._snapshot, done_codes)
-        recent = self._registry.methods_issued_since(person_id, days=WINDOW_DAYS)
-        fresh = [m for m in candidates if m.code not in recent]
-        if not fresh:
-            reason = REASON_ALL_RECENT if candidates else REASON_NO_METHOD
-            return self._registry.refuse_request(person_id, request_id, key_params, reason)
-        chosen = fresh[0]
-        return self._registry.request_recommendation(
-            person_id, request_id, key_params, _raw_ref(chosen), chosen.code
-        )
+    def _issue_new(
+        self,
+        person_id: str,
+        request_id: str,
+        key_params: dict,
+        done_codes: frozenset,
+        moment: str,
+        timezone_name: Optional[str],
+        outcomes: Optional[dict],
+    ) -> RequestResult:
+        mastered = codes_with(outcomes, OUTCOME_MASTERED)
+        not_mastered = codes_with(outcomes, OUTCOME_NOT_MASTERED)
+        candidates = eligible_methods(self._snapshot, frozenset(done_codes) | mastered)
+        recent = self._registry.methods_issued_since(person_id, days=WINDOW_DAYS, at=moment)
+        repeats_used = self._registry.repeats_used(person_id) if not_mastered else {}
+        computed_flags = []
+        if timezone_name is None:
+            computed_flags.append(FLAG_TIMEZONE_UNKNOWN)
+        if not outcomes:
+            computed_flags.append(FLAG_MASTERY_UNKNOWN)
+        week = person_week(parse_utc(moment), timezone_name)
+        while True:
+            choice = choose_method(candidates, recent, not_mastered, repeats_used)
+            selection = {
+                "computed_at": moment,
+                "week": week,
+                "selection_reason": choice.selection_reason,
+                "selection_path": SELECTION_PATH_CATALOG,
+                "mentor_handoff_methods": list(choice.mentor_handoff),
+                "flags": computed_flags,
+            }
+            if choice.method is None:
+                return self._registry.refuse_request(
+                    person_id, request_id, key_params, choice.refusal, at=moment, selection=selection
+                )
+            is_repeat = choice.selection_reason == SELECTION_REPEAT_NOT_MASTERED
+            try:
+                return self._registry.request_recommendation(
+                    person_id, request_id, key_params, _raw_ref(choice.method), choice.method.code,
+                    at=moment, selection=selection, repeat_limit=REPEAT_LIMIT if is_repeat else None,
+                )
+            except RepeatLimitReached as exc:
+                # A parallel request took the last repeat after the count above; choose again.
+                repeats_used = {**repeats_used, exc.method_code: exc.used}
 
     def _outcome(self, result: RequestResult, slot: Optional[str], slot_cut_date: Optional[str]) -> FlowOutcome:
         flags = []
@@ -272,7 +398,9 @@ class RecommendationFlow:
                 flags.append(FLAG_NOT_LIVE)
         if slot is None:
             flags.append(FLAG_SLOT_UNKNOWN)
-        return FlowOutcome(result, method, slot, slot_cut_date, tuple(flags), state)
+        if result.selection is not None:
+            flags.extend(result.selection["flags"])
+        return FlowOutcome(result, method, slot, slot_cut_date, tuple(flags), state, result.selection)
 
     def show(self, recommendation_ref: str) -> str:
         """
@@ -315,7 +443,9 @@ class RecommendationFlow:
 def _outcome_json(outcome: FlowOutcome) -> dict:
     result = outcome.result
     method = outcome.method
+    selection = outcome.selection or {}
     return {
+        "response_version": RESPONSE_VERSION,
         "outcome": result.outcome,
         "replayed": result.replayed,
         "recommendation_ref": result.recommendation_ref,
@@ -327,6 +457,12 @@ def _outcome_json(outcome: FlowOutcome) -> dict:
         "short_action": method.short_action if method else None,
         "slot": outcome.slot,
         "slot_cut_date": outcome.slot_cut_date,
+        "selection_basis": None,  # raw-v0 basis: no method-to-slot mapping yet
+        "selection_reason": selection.get("selection_reason"),
+        "selection_path": selection.get("selection_path"),
+        "week": selection.get("week"),
+        "computed_at": selection.get("computed_at"),
+        "mentor_handoff_methods": selection.get("mentor_handoff_methods", []),
         "flags": list(outcome.flags),
     }
 
@@ -343,6 +479,11 @@ def _build_parser() -> argparse.ArgumentParser:
     request.add_argument("--params-json", required=True, help='JSON object, for example {"case": "...", "probe": "..."}')
     request.add_argument("--slot")
     request.add_argument("--slot-cut-date")
+    request.add_argument("--timezone", help="IANA zone of the person, for example Europe/Moscow")
+    request.add_argument(
+        "--outcomes-json", help='outcomes of earlier methods, for example {"M.026": "not_mastered"}'
+    )
+    request.add_argument("--now", help="moment of the request, YYYY-MM-DDTHH:MM:SSZ (default: server clock)")
     show = commands.add_parser("show", help="test stage: record grounding as passed and the show as done")
     show.add_argument("--ref", required=True)
     confirm = commands.add_parser("confirm", help="confirm the delivery of a shown recommendation")
@@ -363,7 +504,13 @@ def _run_command(args: argparse.Namespace, registry: RecommendationRegistry) -> 
         params = json.loads(args.params_json)
         if not isinstance(params, dict):
             raise ValueError("--params-json must be a JSON object")
-        return _outcome_json(flow.request(args.person, args.request_id, params, args.slot, args.slot_cut_date))
+        outcomes = json.loads(args.outcomes_json) if args.outcomes_json is not None else None
+        return _outcome_json(
+            flow.request(
+                args.person, args.request_id, params, args.slot, args.slot_cut_date,
+                timezone_name=args.timezone, outcomes=outcomes, now=args.now,
+            )
+        )
     flow = RecommendationFlow(registry, CatalogSnapshot("none", {}))
     if args.command == "show":
         return {"recommendation_ref": args.ref, "state": flow.show(args.ref)}

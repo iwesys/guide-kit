@@ -55,7 +55,7 @@ class TestInputs:
         week = _week("2026-12-09T12:00:00Z", "Europe/Moscow")
         assert (week["timezone"], week["computed_at"]) == ("Europe/Moscow", "2026-12-09T12:00:00Z")
 
-    @pytest.mark.parametrize("name", ["Mars/Base", "", "Европа/Москва", 3])
+    @pytest.mark.parametrize("name", ["Mars/Base", "", "Europe/Zürich", 3])
     def test_an_unknown_or_malformed_zone_is_rejected(self, name):
         with pytest.raises(ValueError):
             zone(name)

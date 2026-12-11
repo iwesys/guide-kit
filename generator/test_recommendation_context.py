@@ -148,6 +148,43 @@ class TestHistoryState:
         assert context["history_state"] == HISTORY_LAST_REFUSAL
         assert (last["outcome"], last["reason_code"], last["method_code"]) == (OUTCOME_REFUSED, REASON_ALL_RECENT, None)
 
+    def test_a_delivery_then_a_later_refusal_answers_both(self, tmp_path, db):
+        reg = Registry(tmp_path, db, ONE_METHOD)
+        delivered = reg.issue("req-1", now=SUNDAY_LAST_SECOND)
+        reg.clock.advance(hours=1)
+        assert reg.request("req-2").result.outcome == OUTCOME_REFUSED
+        reg.close()
+        context = _context(db)
+        assert context["tool_version"] == TOOL_VERSION == 1  # the gateway checks version 1
+        assert set(context) == {"tool_version", "now", "flags", "history_state", "last_selection"}
+        issued = context["last_selection"]["last_issued"]
+        assert (issued["recommendation_ref"], issued["method_code"], issued["state"]) == (
+            delivered.result.recommendation_ref, "M.052", ISSUED,
+        )
+        assert issued["issued_at"] == NOW and issued["selection_reason"] == SELECTION_FIRST_ELIGIBLE
+        assert issued["week"]["iso_week"] == 50
+        assert "outcome" not in issued and "reason_code" not in issued
+
+    def test_a_refusal_without_any_delivery_has_no_last_issued(self, tmp_path, db):
+        Registry(tmp_path, db).close()  # the real schema, no records
+        conn = sqlite3.connect(db)  # a refusal with nothing delivered cannot come from the flow today
+        conn.execute(
+            "INSERT INTO request (person_id, request_id, request_json, outcome, reason_code, created_at) "
+            "VALUES ('p-1', 'req-1', '{}', ?, ?, ?)",
+            (OUTCOME_REFUSED, REASON_ALL_RECENT, NOW),
+        )
+        conn.commit()
+        conn.close()
+        context = _context(db)
+        assert context["history_state"] == HISTORY_LAST_REFUSAL
+        assert context["last_selection"]["last_issued"] is None
+
+    def test_a_delivered_last_selection_has_no_nested_last_issued(self, tmp_path, db):
+        reg = Registry(tmp_path, db)
+        reg.issue("req-1")
+        reg.close()
+        assert "last_issued" not in _context(db)["last_selection"]
+
     def test_a_delivery_later_in_time_than_the_refusal_is_the_last_selection(self, tmp_path, db):
         reg = Registry(tmp_path, db, ONE_METHOD)
         reg.issue("req-1")

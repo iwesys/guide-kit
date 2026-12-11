@@ -14,6 +14,12 @@ last received was chosen. This module answers that and nothing else:
   compared with the delivery time; on a tie the later request (request order) wins.
 - `history_state`: `none` (no delivered recommendation and no refusal; the person may still have
   undelivered records), `last_issued`, `last_refusal`.
+- A refusal hides nothing (WP-498 letter 55, pilot decision 10.12): when `last_selection` is a
+  refusal, it also carries `last_issued`, the last recommendation delivered to the person (the same
+  fields as a delivered `last_selection`, without `outcome` and `reason_code`), or null if none was
+  delivered. The mentor then still sees the method the person received before the refusal. The
+  field lives inside `last_selection`, so the gateway's check of the top-level shape and
+  `tool_version` 1 stay as they are.
 - The selection fields (reason, path, week, flags) are returned as computed when the selection was
   made; records written before they existed return null for them. A stored selection that is not
   a JSON object is a database error, never a guess.
@@ -116,6 +122,15 @@ def _selection_fields(selection_json: Optional[str]) -> dict:
     }
 
 
+def _issued_fields(issued: tuple) -> dict:
+    """The delivered recommendation's own fields, as `_last_issued` reads them."""
+    issued_at, _rowid, recommendation_ref, method_code, state, selection_json = issued
+    return {
+        "recommendation_ref": recommendation_ref, "method_code": method_code,
+        "issued_at": issued_at, "state": state, **_selection_fields(selection_json),
+    }
+
+
 def recommendation_context(
     conn: sqlite3.Connection, person_id: str, now: str, timezone_name: Optional[str] = None
 ) -> dict:
@@ -137,14 +152,10 @@ def recommendation_context(
             **_selection_fields(selection_json),
         }
         last["computed_at"] = last["computed_at"] or created_at
+        last["last_issued"] = _issued_fields(issued) if issued is not None else None
     elif issued is not None:
-        issued_at, _rowid, recommendation_ref, method_code, state, selection_json = issued
         history_state = HISTORY_LAST_ISSUED
-        last = {
-            "outcome": OUTCOME_RECOMMENDATION, "recommendation_ref": recommendation_ref,
-            "method_code": method_code, "reason_code": None, "issued_at": issued_at, "state": state,
-            **_selection_fields(selection_json),
-        }
+        last = {"outcome": OUTCOME_RECOMMENDATION, "reason_code": None, **_issued_fields(issued)}
     else:
         history_state = HISTORY_NONE
         last = None

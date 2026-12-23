@@ -74,6 +74,18 @@ written, even when nothing was quarantined). The generator doesn't read
 consumes `profile.yaml` directly (see Usage above). Wiring the two together
 is open work, not yet scheduled.
 
+To check the Git checkout at a path from the user's routing map without
+classifying or writing files, run:
+
+```bash
+python3 classify.py --base /path/to/your/notes --check-repo
+```
+
+The JSON status is `present` for a checkout rooted at that path (including a
+linked worktree), `absent` when the path or its Git marker is missing, or
+`unknown` when the check fails. The result describes the local path only.
+Check the remote host separately before creating or publishing a repository.
+
 ## Optional next steps
 
 The generated guide can end with two short invitation blocks — pure text, no

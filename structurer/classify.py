@@ -7,6 +7,7 @@ The LLM fallback (§3 step 4) is a separate slice, not implemented here.
 
 CLI:
     python3 classify.py --base <path> [--homes homes.yaml] [--out .structurer/type-index.json]
+    python3 classify.py --base <path> --check-repo
 """
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ import argparse
 import json
 import logging
 import os
+from pathlib import Path
+import subprocess
 
 from extractors import load_extractors
 from freshness import build_freshness
@@ -216,14 +219,51 @@ def write_quarantine_report(files: dict[str, dict], out_path: str) -> int:
     return len(quarantined)
 
 
+def check_local_repository(base: str) -> str:
+    """Check for a Git working tree rooted at this exact local address."""
+    if not base.strip():
+        return "unknown"
+    try:
+        root = Path(base).resolve(strict=True)
+        # A linked worktree has a .git file. A dangling .git link is a
+        # failed check, so look for the marker without following symlinks.
+        (root / ".git").lstat()
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, RuntimeError, ValueError):
+        return "unknown"
+
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if result.returncode == 0 and os.fsdecode(result.stdout.removesuffix(b"\n")) == str(root):
+        return "present"
+    return "unknown"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="guide-kit structurer: classify a note base into type-index.json")
     parser.add_argument("--base", required=True, help="path to the user's note base")
+    parser.add_argument("--check-repo", action="store_true", help="check for a local Git checkout rooted at --base")
     parser.add_argument("--homes", default="homes.yaml", help="relative to --base unless absolute; tolerant of absence")
     parser.add_argument("--extractors", default="extractors.yaml", help="relative to --base unless absolute; tolerant of absence")
     parser.add_argument("--out", default=".structurer/type-index.json", help="relative to --base unless absolute")
     parser.add_argument("--quarantine-report", default=".structurer/quarantine-report.md", help="relative to --base unless absolute")
     args = parser.parse_args()
+
+    if args.check_repo:
+        print(json.dumps({"status": check_local_repository(args.base)}))
+        return
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 

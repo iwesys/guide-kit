@@ -5,8 +5,10 @@ Run: cd structurer && pytest
 from __future__ import annotations
 
 import json
+from pathlib import Path
+import subprocess
 
-from classify import classify_file, main, walk_and_classify, write_type_index
+from classify import check_local_repository, classify_file, main, walk_and_classify, write_type_index
 from extractors import ExtractorRule
 from homes import HomeRule, load_homes, match_home
 from signals import detect_event_date, read_frontmatter, read_frontmatter_override
@@ -293,6 +295,77 @@ def test_write_type_index_wraps_with_schema_version(tmp_path):
 # ---------------------------------------------------------------------------
 # classify.py — main() CLI
 # ---------------------------------------------------------------------------
+
+def test_check_repo_cli_reports_checkout_and_leaves_base_untouched(tmp_path, monkeypatch, capsys):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "note.md").write_text("body\n")
+    monkeypatch.setattr("sys.argv", ["classify.py", "--base", str(tmp_path), "--check-repo"])
+    main()
+
+    assert json.loads(capsys.readouterr().out) == {"status": "present"}
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [".git", "note.md"]
+
+
+def test_check_repo_reports_absent_for_missing_path_and_parent_checkout(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    nested = tmp_path / "notes"
+    nested.mkdir()
+
+    assert check_local_repository(str(nested)) == "absent"
+    assert check_local_repository(str(tmp_path / "missing")) == "absent"
+
+
+def test_check_repo_recognizes_linked_worktree(tmp_path):
+    repo = tmp_path / "repo"
+    worktree = tmp_path / "worktree"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com",
+            "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "Initial commit",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)],
+        check=True,
+    )
+
+    assert check_local_repository(str(worktree)) == "present"
+
+
+def test_check_repo_reports_unknown_for_empty_path_even_in_checkout(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.chdir(tmp_path)
+
+    assert check_local_repository("") == "unknown"
+
+
+def test_check_repo_reports_unknown_for_file_at_requested_path(tmp_path):
+    path = tmp_path / "notes"
+    path.touch()
+
+    assert check_local_repository(str(path)) == "unknown"
+
+
+def test_check_repo_reports_unknown_for_invalid_git_marker(tmp_path):
+    (tmp_path / ".git").write_text("gitdir: missing\n")
+
+    assert check_local_repository(str(tmp_path)) == "unknown"
+
+
+def test_check_repo_reports_unknown_when_marker_cannot_be_read(tmp_path, monkeypatch):
+    original_lstat = Path.lstat
+
+    def lstat(path, *args, **kwargs):
+        if path == tmp_path / ".git":
+            raise PermissionError(path)
+        return original_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+
+    assert check_local_repository(str(tmp_path)) == "unknown"
+
 
 def test_default_homes_path_resolves_against_base_not_cwd(tmp_path, monkeypatch):
     # Cold-review finding, 2026-07-15 (round 2): the default `--homes homes.yaml`
